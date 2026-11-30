@@ -16,7 +16,7 @@ on:
       source_ref:
         description: 分支、tag 或提交 SHA（默认钉在 v1.0.207）
         type: string
-        default: 'ab6906b54ac4'
+        default: 'v1.0.207'
       flutter_version:
         description: Flutter 版本
         type: string
@@ -42,6 +42,8 @@ jobs:
           repository: ${{ inputs.source_repo }}
           ref: ${{ inputs.source_ref }}
           path: src
+          fetch-depth: 1
+          fetch-tags: true
           persist-credentials: false
 
       - name: Apply keychain fallback patch
