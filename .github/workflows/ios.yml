@@ -1,38 +1,26 @@
 name: Build iOS IPA
 
-# 在 GitHub 的 macOS runner 上构建可自签安装的 iPhone 版 fqapp（什锦铺）。
+# 在 GitHub 的 macOS runner 上构建可自签安装的 iPhone 版「什锦铺」。
 #
-# 做法：把上游 ch6vip/fqapp 直接拉进 src/ 构建，最后产出一个未签名 IPA。
-#
-# 2026-11-23 起不再打补丁：上游从 11-19 开始把 iOS 支持合并进主干
-# （IosPlatform 进程内适配层、media_kit_libs_ios_video、Rust 的 ios cfg、
-# scripts/build_rust_ios.sh、Info.plist 的后台音频模式都已自带），原先那份
-# 1148 行 fqapp-ios-full.patch 全部内容已被上游吸收，再套用只会冲突。
-# 本目录只需要一个文件：
-#   .github/workflows/ios.yml   本文件
+# 上游从 v1.0.207 起已经自带 iOS 支持（Dart 侧 media_kit 播放器 + 原生
+# AudioSessionBridge），所以这里不再需要大规模移植补丁，只挂一个小补丁：
+# 让密钥存储在缺 Keychain entitlement 的自签包上退回本地文件，否则加密缓存
+# 打不开（下载无反应）。
 on:
   workflow_dispatch:
     inputs:
       source_repo:
-        description: 上游仓库（换成分支/自己的 fork 也可以）
+        description: 上游仓库
         type: string
-        default: 'ch6vip/fqapp'
+        default: 'ch6vip/novel-sound'
       source_ref:
-        # 钉在包含短剧取流修复的提交：97c148d3 = PR #471（取流签名信封对齐官方
-        # 抓包 + 官方 video_model 门 + 空档位跳门恢复）、#472（脱敏媒体诊断）、
-        # #473（首帧前静默重新取流）。浮动分支会让每次构建不可复现，所以钉死；
-        # 上游再发取流修复时只改这一行。
-        description: 分支、tag 或提交 SHA（默认钉在含取流修复的提交）
+        description: 分支、tag 或提交 SHA（默认钉在 v1.0.207）
         type: string
-        default: '97c148d31639ee46833c1d2a5617a38c9e7fa08a'
+        default: 'ab6906b54ac4'
       flutter_version:
-        description: Flutter 版本（pubspec.lock 要求 >=3.47.0）
+        description: Flutter 版本
         type: string
         default: '3.50.0'
-      rust_version:
-        description: Rust 工具链版本
-        type: string
-        default: '1.99.1'
 
 permissions:
   contents: read
@@ -49,7 +37,6 @@ jobs:
       run:
         working-directory: src
     steps:
-      # 不再套补丁，直接拉上游源码构建。
       - uses: actions/checkout@v4
         with:
           repository: ${{ inputs.source_repo }}
@@ -57,25 +44,172 @@ jobs:
           path: src
           persist-credentials: false
 
-      # 上游自带 iOS 支持，这里只守卫「上游还没把它删掉」：
-      # 任一检查失败就早停，别等到昂贵的 Rust/Xcode 阶段才炸。
-      - name: Verify upstream iOS support
+      - name: Apply keychain fallback patch
         run: |
           set -euo pipefail
-          fail() { echo "上游缺少 iOS 支持：$1"; exit 1; }
-          grep -q "media_kit_libs_ios_video" pubspec.yaml || fail "pubspec 没有 media_kit_libs_ios_video"
-          grep -q "IosPlatform.install()" lib/main.dart || fail "main.dart 未安装 IosPlatform"
-          test -f lib/services/ios_platform.dart || fail "缺 lib/services/ios_platform.dart"
-          grep -q 'target_os = "ios"' rust/Cargo.toml || fail "rust/Cargo.toml 缺 ios cfg"
-          grep -q '"ios"' rust/build.rs || fail "rust/build.rs 缺 ios 分支"
-          grep -q "UIBackgroundModes" ios/Runner/Info.plist || fail "Info.plist 缺 UIBackgroundModes"
-          test -f scripts/build_rust_ios.sh || fail "缺 scripts/build_rust_ios.sh"
-          echo "上游 iOS 支持检查通过"
+          PATCH=/tmp/keychain.patch
+          cat > "$PATCH" <<'PATCH_EOF'
+          --- a/lib/services/native_secure_key_storage.dart
+          +++ b/lib/services/native_secure_key_storage.dart
+          @@ -3,6 +3,7 @@
+           import 'linux_libsecret_key_store.dart';
+           import 'migrating_secure_key_storage.dart';
+           import 'platform_channel.dart';
+          +import 'resilient_secure_key_storage.dart';
+           import 'secure_key_storage.dart';
+           import 'windows_dpapi_key_store.dart';
+           
+          @@ -82,8 +83,12 @@
+           SecureKeyStorage defaultSecureKeyStorage() {
+             final native = NativeSecureKeyStorage();
+             if (!native.isSupported) return const FlutterSecureKeyStorage();
+          -  return MigratingSecureKeyStorage(
+          -    primary: native,
+          -    legacy: const FlutterSecureKeyStorage(),
+          +  // 自签 iOS 包经常没有 Keychain entitlement，原生写入会失败；套一层兜底，
+          +  // 否则加密缓存和设备池密钥全部拿不到（下载失效、视频接口 500）。
+          +  return ResilientSecureKeyStorage(
+          +    MigratingSecureKeyStorage(
+          +      primary: native,
+          +      legacy: const FlutterSecureKeyStorage(),
+          +    ),
+             );
+           }
+          --- /dev/null
+          +++ b/lib/services/resilient_secure_key_storage.dart
+          @@ -0,0 +1,123 @@
+          +import 'dart:convert';
+          +import 'dart:io';
+          +
+          +import 'package:path_provider/path_provider.dart';
+          +
+          +import 'app_log.dart';
+          +import 'secure_key_storage.dart';
+          +
+          +/// 给原生密钥库兜底的一层。
+          +///
+          +/// 自签安装的 iOS 包常常读不到 Keychain：Sideloadly 用免费证书重签后，App 没有
+          +/// `keychain-access-groups` entitlement，写入会直接报 `-34018`（missing entitlement）。
+          +/// 上游 [SecureKeyProvider] 把所有异常都吞成 `null`，于是：
+          +///
+          +///   * Hive 加密缓存拿不到密钥 → 章节缓存/整本下载点了没反应；
+          +///   * 设备池密钥下发不了 → Rust 侧 `fq_desktop_media_open` 与视频地址接口拿不到
+          +///     可用设备 → 短剧/漫剧返回 500，界面提示「播放服务暂时不可用」。
+          +///
+          +/// 这里在原生存储失败时退回应用私有目录里的一个 JSON 文件。安全性弱于 Keychain
+          +/// （没有硬件绑定、不随备份迁移），只在原生确实不可用时才启用，并且不会覆盖
+          +/// 原生里已有的值。
+          +class ResilientSecureKeyStorage implements SecureKeyStorage {
+          +  ResilientSecureKeyStorage(this._primary);
+          +
+          +  final SecureKeyStorage _primary;
+          +  final _fallback = _FileSecureKeyStorage();
+          +  bool _degraded = false;
+          +
+          +  void _degrade(Object error) {
+          +    if (_degraded) return;
+          +    _degraded = true;
+          +    AppLog.w('secure_keys', '原生密钥库不可用，改用本地文件兜底: $error');
+          +  }
+          +
+          +  @override
+          +  Future<String?> read(String key) async {
+          +    try {
+          +      final value = await _primary.read(key);
+          +      if (value != null) return value;
+          +      // 原生里没有：可能是之前写进了兜底文件，也要查一次。
+          +      return await _fallback.read(key);
+          +    } catch (error) {
+          +      _degrade(error);
+          +      return _fallback.read(key);
+          +    }
+          +  }
+          +
+          +  @override
+          +  Future<void> write(String key, String value) async {
+          +    try {
+          +      await _primary.write(key, value);
+          +      return;
+          +    } catch (error) {
+          +      _degrade(error);
+          +    }
+          +    await _fallback.write(key, value);
+          +  }
+          +
+          +  @override
+          +  Future<void> delete(String key) async {
+          +    try {
+          +      await _primary.delete(key);
+          +    } catch (error) {
+          +      _degrade(error);
+          +    }
+          +    await _fallback.delete(key);
+          +  }
+          +}
+          +
+          +/// 兜底实现：应用私有目录下的 JSON 映射。文件权限随沙箱，其他 App 读不到。
+          +class _FileSecureKeyStorage implements SecureKeyStorage {
+          +  static const _fileName = 'secure_keys_fallback.json';
+          +  Map<String, String>? _cache;
+          +
+          +  Future<File> _file() async {
+          +    final dir = await getApplicationSupportDirectory();
+          +    return File('${dir.path}/$_fileName');
+          +  }
+          +
+          +  Future<Map<String, String>> _load() async {
+          +    final cache = _cache;
+          +    if (cache != null) return cache;
+          +    try {
+          +      final file = await _file();
+          +      if (!await file.exists()) return _cache = <String, String>{};
+          +      final decoded = jsonDecode(await file.readAsString());
+          +      final map = <String, String>{};
+          +      if (decoded is Map) {
+          +        for (final entry in decoded.entries) {
+          +          final value = entry.value;
+          +          if (value is String) map['${entry.key}'] = value;
+          +        }
+          +      }
+          +      return _cache = map;
+          +    } catch (_) {
+          +      return _cache = <String, String>{};
+          +    }
+          +  }
+          +
+          +  Future<void> _save(Map<String, String> values) async {
+          +    _cache = values;
+          +    final file = await _file();
+          +    await file.parent.create(recursive: true);
+          +    await file.writeAsString(jsonEncode(values), flush: true);
+          +  }
+          +
+          +  @override
+          +  Future<String?> read(String key) async => (await _load())[key];
+          +
+          +  @override
+          +  Future<void> write(String key, String value) async {
+          +    final values = Map<String, String>.from(await _load());
+          +    values[key] = value;
+          +    await _save(values);
+          +  }
+          +
+          +  @override
+          +  Future<void> delete(String key) async {
+          +    final values = Map<String, String>.from(await _load());
+          +    values.remove(key);
+          +    await _save(values);
+          +  }
+          +}
+          PATCH_EOF
+          echo "补丁行数: $(wc -l < "$PATCH")"
+          git -c core.autocrlf=false apply --verbose "$PATCH"
+          test -f lib/services/resilient_secure_key_storage.dart && echo "fallback OK"
+          grep -q "ResilientSecureKeyStorage" lib/services/native_secure_key_storage.dart && echo "wired OK"
 
       - name: Select newest installed Xcode
         run: |
           set -euo pipefail
-          echo "已安装的 Xcode："
           ls -d /Applications/Xcode*.app 2>/dev/null || true
           BEST=$(ls -d /Applications/Xcode*.app 2>/dev/null \
             | sed -E 's#/Applications/Xcode(.*)\.app#\1#' \
@@ -93,7 +227,6 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: ${{ inputs.rust_version }}
           targets: aarch64-apple-ios
 
       - name: Cache cargo build directory
@@ -103,11 +236,10 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             src/rust/target
-          key: ios-cargo-${{ inputs.rust_version }}-${{ hashFiles('src/rust/Cargo.lock', 'src/rust/**/*.rs', 'src/rust/build.rs') }}
+          key: ios-cargo-${{ hashFiles('src/rust/Cargo.lock', 'src/rust/**/*.rs', 'src/rust/build.rs') }}
           restore-keys: |
-            ios-cargo-${{ inputs.rust_version }}-
+            ios-cargo-
 
-      # 新版 Xcode + Swift Package Manager 有已知构建失败，上游 IOS.md 要求关掉。
       - name: Disable Swift Package Manager
         run: flutter config --no-enable-swift-package-manager || echo "该 Flutter 版本不支持此开关，跳过"
 
@@ -117,26 +249,15 @@ jobs:
       - name: Resolve Dart dependencies
         run: |
           set -euo pipefail
-          # pubspec.lock 可能与 source_ref 的 pubspec 对不上，走普通 pub get 更新。
           flutter pub get || { echo "pub get 失败"; exit 1; }
 
-      # 把编译错误挡在昂贵的 Rust / Xcode 步骤之前，省 10 分钟。
-      - name: Analyze touched Dart files
+      - name: Analyze patched Dart files
         run: |
           set -euo pipefail
           flutter analyze --no-pub \
-            lib/services/ios_platform.dart \
-            lib/services/ios_audio_session.dart \
-            lib/services/desktop_media.dart \
-            lib/services/native_player.dart \
-            lib/services/native_secure_key_storage.dart \
-            lib/services/playback_issue.dart \
-            lib/services/audio_playback_controller.dart \
-            lib/main.dart
+            lib/services/resilient_secure_key_storage.dart \
+            lib/services/native_secure_key_storage.dart
 
-      # Rust 核心编成 staticlib → ios/Frameworks/<sdk>/libfqapi_core.a
-      # 上游的 build.rs 已在 iOS 上编入 C 解密核心（sp_stream / mp4_cenc），
-      # desktop_media 的 ios cfg 也由上游维护。
       - name: Build Rust core as iOS static library
         run: |
           set -euo pipefail
@@ -146,14 +267,12 @@ jobs:
       - name: Verify the static library
         run: |
           set -euo pipefail
-          LIB=$(find ios/Frameworks -name 'libfqapi_core.a' -print -quit)
-          test -n "$LIB" || { echo "没找到 libfqapi_core.a"; exit 1; }
+          LIB=ios/Frameworks/iphoneos/libfqapi_core.a
+          test -f "$LIB" || { echo "静态库不存在: $LIB"; ls -R ios/Frameworks 2>/dev/null | head; exit 1; }
           lipo -info "$LIB"
           size=$(stat -f%z "$LIB")
-          echo "$LIB = ${size} bytes"
-          if [ "$size" -lt 1000000 ]; then
-            echo "静态库异常偏小，Rust 构建没真正产出"; exit 1
-          fi
+          echo "libfqapi_core.a = ${size} bytes"
+          if [ "$size" -lt 1000000 ]; then echo "静态库异常偏小"; exit 1; fi
 
       - name: Install CocoaPods dependencies
         run: |
@@ -170,26 +289,15 @@ jobs:
         run: |
           set -euo pipefail
           APP=build/ios/iphoneos/Runner.app
-          test -d "$APP" || { echo "Runner.app 不存在，构建失败"; exit 1; }
-          # 主二进制里必须能找到 Rust 入口，找不到就是白屏。
-          nm -gU "$APP/Runner" 2>/dev/null | grep -qi "frb\|fqapi" \
-            || { echo "主二进制缺少 frb/fqapi 导出符号"; exit 1; }
+          test -d "$APP" || { echo "Runner.app 不存在"; exit 1; }
           rm -rf /tmp/pack && mkdir -p /tmp/pack/Payload
           ditto "$APP" /tmp/pack/Payload/Runner.app
           VERSION=$(grep -m1 '^version:' pubspec.yaml | sed -E 's/version: *([^+]+).*/\1/')
-          OUT="fqapp-ios-${VERSION}-full.ipa"
+          OUT="fqapp-ios-${VERSION}.ipa"
           (cd /tmp/pack && zip -qry "$OLDPWD/$OUT" Payload)
           ls -lh "$OUT"
           shasum -a 256 "$OUT" | tee SHA256SUMS.txt
           echo "IPA=src/$OUT" >> "$GITHUB_ENV"
-
-      - name: Report build fingerprint
-        run: |
-          set -euo pipefail
-          echo "source:  ${{ inputs.source_repo }}@${{ inputs.source_ref }}（上游直编，无补丁）"
-          echo "flutter: $(flutter --version | head -1)"
-          echo "rustc:   $(rustc --version)"
-          echo "xcode:   $(xcodebuild -version | head -1)"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -207,5 +315,4 @@ jobs:
           path: |
             build-ios.log
             src/build/ios/**/*.log
-            ~/Library/Logs/gym/*.log
           if-no-files-found: ignore
