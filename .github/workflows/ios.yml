@@ -46,7 +46,7 @@ jobs:
           fetch-tags: true
           persist-credentials: false
 
-      - name: Apply keychain fallback patch
+      - name: Apply iOS patch
         run: |
           set -euo pipefail
           PATCH=/tmp/keychain.patch
@@ -77,6 +77,246 @@ jobs:
           +    ),
              );
            }
+          --- a/lib/pages/player_page.dart
+          +++ b/lib/pages/player_page.dart
+          @@ -357,6 +357,15 @@
+             int? _danmakuResumeMs;
+           
+             Timer? _serviceRetryTimer;
+          +
+          +  /// 定时关闭：到点自动暂停。null 表示未开启。
+          +  Timer? _sleepTimerTick;
+          +  DateTime? _sleepAt;
+          +
+          +  /// 意外暂停的自愈：界面仍认为在播、播放器却停了时补一次 play。
+          +  Timer? _resumeAfterPauseTimer;
+          +  DateTime? _lastResumeAt;
+          +  int _resumeBurst = 0;
+           
+             /// 在飞的弹幕请求取消柄：切集与销毁时作废（官方 `w()` dispose 的等价）。
+             BackendRequest? _danmakuFlight;
+          @@ -844,6 +853,80 @@
+             }
+           
+             @override
+          +  /// 剩余时间；未开启时为 null。
+          +  Duration? get _sleepRemaining {
+          +    final at = _sleepAt;
+          +    if (at == null) return null;
+          +    final left = at.difference(DateTime.now());
+          +    return left.isNegative ? Duration.zero : left;
+          +  }
+          +
+          +  /// 设置/取消定时关闭。[duration] 为 null 表示取消。
+          +  void _setSleepTimer(Duration? duration) {
+          +    _sleepTimerTick?.cancel();
+          +    _sleepTimerTick = null;
+          +    if (duration == null) {
+          +      setState(() => _sleepAt = null);
+          +      return;
+          +    }
+          +    setState(() => _sleepAt = DateTime.now().add(duration));
+          +    _sleepTimerTick = Timer.periodic(const Duration(seconds: 1), (timer) {
+          +      if (!mounted) {
+          +        timer.cancel();
+          +        return;
+          +      }
+          +      final left = _sleepRemaining;
+          +      if (left == null) {
+          +        timer.cancel();
+          +        return;
+          +      }
+          +      if (left <= Duration.zero) {
+          +        timer.cancel();
+          +        _sleepTimerTick = null;
+          +        setState(() => _sleepAt = null);
+          +        unawaited(_pauseForSleepTimer());
+          +        return;
+          +      }
+          +      setState(() {});
+          +    });
+          +  }
+          +
+          +  Future<void> _pauseForSleepTimer() async {
+          +    try {
+          +      await _player?.pause();
+          +    } catch (_) {
+          +      // 暂停失败也不影响提示，用户仍可手动操作。
+          +    }
+          +    if (!mounted) return;
+          +    ScaffoldMessenger.maybeOf(
+          +      context,
+          +    )?.showSnackBar(const SnackBar(content: Text('定时结束，已暂停播放')));
+          +  }
+          +
+          +  /// 意外暂停自愈。
+          +  ///
+          +  /// iOS 上偶尔会出现「画面停住、但界面仍显示正在播放」，用户手动暂停再
+          +  /// 播放即可恢复。这里在检测到这种状态时自动补一次 play，效果相同。
+          +  /// 只在应用前台、且界面意图仍是播放时触发，10 秒内最多补 3 次，
+          +  /// 避免和平台真实的暂停意图反复打架。
+          +  void _scheduleResumeAfterUnexpectedPause(NativePlayer player) {
+          +    if (!Platform.isIOS) return;
+          +    final now = DateTime.now();
+          +    final last = _lastResumeAt;
+          +    _resumeBurst = last != null && now.difference(last) < const Duration(seconds: 10)
+          +        ? _resumeBurst + 1
+          +        : 0;
+          +    if (_resumeBurst > 2) return;
+          +    _resumeAfterPauseTimer?.cancel();
+          +    _resumeAfterPauseTimer = Timer(const Duration(milliseconds: 600), () {
+          +      if (!mounted || !_playing) return;
+          +      if (!playbackAppIsActive(_lastLifecycleState)) return;
+          +      if (!identical(_player, player)) return;
+          +      _lastResumeAt = DateTime.now();
+          +      unawaited(player.play());
+          +    });
+          +  }
+          +
+             void dispose() {
+               WidgetsBinding.instance.removeObserver(this);
+               _unregisterFairMemoryFlush?.call();
+          @@ -851,6 +934,8 @@
+               unawaited(NativePlayer.setKeepScreenOn(false).catchError((Object _) {}));
+               unawaited(_stopFloating());
+               _serviceRetryTimer?.cancel();
+          +    _sleepTimerTick?.cancel();
+          +    _resumeAfterPauseTimer?.cancel();
+               _progressTimer?.cancel();
+               _prefetchTimer?.cancel();
+               _autoCacheTimer?.cancel();
+          @@ -902,7 +987,10 @@
+           
+             /// 是否满足进悬浮窗的条件：开关开 + 正在播 + 播放器就绪。
+             bool _canFloat() =>
+          -      !isWindowsDesktop &&
+          +      // 悬浮窗是 Android 前台服务的专有能力。iOS 与桌面没有对应实现，一旦
+          +      // 被判定成「可用」，下拉控制中心/来电这些 inactive 过渡就会走
+          +      // 「启动失败 → 暂停」分支，表现为视频播到一半自己暂停。
+          +      Platform.isAndroid &&
+                 !_floating &&
+                 !_externalPanelOpen &&
+                 !_switchingSeries &&
+          @@ -1691,6 +1779,9 @@
+                 }),
+                 player.playingStream.listen((playing) {
+                   if (!_current(generation, player)) return;
+          +        if (!playing && _playing) {
+          +          _scheduleResumeAfterUnexpectedPause(player);
+          +        }
+                   // 官方在暂停时写 video_progress：心跳改成 5s 后不能只靠它兜底。
+                   if (_playing && !playing) unawaited(_persistProgress());
+                   if (_playing != playing) setState(() => _playing = playing);
+          @@ -1834,6 +1925,8 @@
+                 relateBook: _episodeRelateBook,
+                 onOpenRelateBook: _episodeRelateBook == null ? null : _openOriginalBook,
+                 coverUrl: ApiClient.instance.absoluteUrl(widget.cover),
+          +      sleepTimerRemaining: _sleepRemaining,
+          +      onSleepTimerPicked: _setSleepTimer,
+                 enabled:
+                     _player != null &&
+                     _activeIndex != null &&
+          --- a/lib/widgets/video_player_chrome.dart
+          +++ b/lib/widgets/video_player_chrome.dart
+          @@ -172,6 +172,12 @@
+             /// 画面撑满 / 默认静音。为 null 时该行不出现。
+             final bool fillScreen;
+             final ValueChanged<bool>? onFillScreenChanged;
+          +
+          +  /// 定时关闭的剩余时间；null 表示未开启。由播放页每秒刷新。
+          +  final Duration? sleepTimerRemaining;
+          +
+          +  /// 选择定时时长；传 null 表示取消定时。
+          +  final ValueChanged<Duration?>? onSleepTimerPicked;
+             final bool defaultMute;
+             final ValueChanged<bool>? onDefaultMuteChanged;
+           
+          @@ -293,6 +299,8 @@
+               this.onOpenRelateBook,
+               this.fillScreen = false,
+               this.onFillScreenChanged,
+          +    this.sleepTimerRemaining,
+          +    this.onSleepTimerPicked,
+               this.defaultMute = true,
+               this.onDefaultMuteChanged,
+               this.danmaku = const [],
+          @@ -1852,6 +1860,43 @@
+             /// 「视频设置」面板：只放开关与入口，倍速/清晰度不在这里（底栏右下角
+             /// 已经写着当前档，点它走 [_showRatePicker] / [_showQualityPicker]）。
+             ///
+          +  String _sleepTimerLabel() {
+          +    final remaining = widget.sleepTimerRemaining;
+          +    if (remaining == null) return '未开启';
+          +    final minutes = remaining.inMinutes;
+          +    final seconds = remaining.inSeconds % 60;
+          +    if (minutes > 0) return '$minutes 分 $seconds 秒后暂停';
+          +    return '$seconds 秒后暂停';
+          +  }
+          +
+          +  Future<void> _openSleepTimerPicker() async {
+          +    final picked = await showModalBottomSheet<Duration>(
+          +      context: context,
+          +      builder: (sheetContext) => SafeArea(
+          +        child: Column(
+          +          mainAxisSize: MainAxisSize.min,
+          +          children: [
+          +            for (final minutes in const [15, 30, 60])
+          +              ListTile(
+          +                key: ValueKey('player-sleep-$minutes'),
+          +                title: Text('$minutes 分钟后暂停'),
+          +                onTap: () => Navigator.of(
+          +                  sheetContext,
+          +                ).pop(Duration(minutes: minutes)),
+          +              ),
+          +            ListTile(
+          +              key: const ValueKey('player-sleep-off'),
+          +              title: const Text('关闭定时'),
+          +              onTap: () => Navigator.of(sheetContext).pop(Duration.zero),
+          +            ),
+          +          ],
+          +        ),
+          +      ),
+          +    );
+          +    if (picked == null) return;
+          +    widget.onSleepTimerPicked!(picked == Duration.zero ? null : picked);
+          +  }
+          +
+             /// 更多面板样式分支：官方 `play_control_panel_style_v681.style` 未下发
+             /// 或为 0 时是浅色面板（`#FAFAFA`、无取消行），下发 1/2 才是深色 V2
+             /// （`Q0()` 染 `#FF1C1C1C`）。
+          @@ -2064,6 +2109,32 @@
+                                       widget.onFillScreenChanged!.call(value);
+                                       setSheetState(() => sheetFill = value);
+                                     },
+          +                        ),
+          +                      ],
+          +                      if (widget.onSleepTimerPicked != null) ...[
+          +                        const SizedBox(height: 12),
+          +                        InkWell(
+          +                          key: const ValueKey('player-more-sleep-row'),
+          +                          onTap: _openSleepTimerPicker,
+          +                          child: Row(
+          +                            children: [
+          +                              const Text(
+          +                                '定时关闭',
+          +                                style: TextStyle(
+          +                                  fontSize: 14,
+          +                                  color: Color(0xFF1B1B1B),
+          +                                ),
+          +                              ),
+          +                              const Spacer(),
+          +                              Text(
+          +                                _sleepTimerLabel(),
+          +                                style: const TextStyle(
+          +                                  fontSize: 12,
+          +                                  color: Color(0xFF8A8A8A),
+          +                                ),
+          +                              ),
+          +                            ],
+          +                          ),
+                                   ),
+                                 ],
+                                 const SizedBox(height: 12),
           --- /dev/null
           +++ b/lib/services/resilient_secure_key_storage.dart
           @@ -0,0 +1,123 @@
@@ -208,6 +448,8 @@ jobs:
           git -c core.autocrlf=false apply --verbose "$PATCH"
           test -f lib/services/resilient_secure_key_storage.dart && echo "fallback OK"
           grep -q "ResilientSecureKeyStorage" lib/services/native_secure_key_storage.dart && echo "wired OK"
+          grep -q "Platform.isAndroid &&" lib/pages/player_page.dart && echo "float guard OK"
+          grep -q "player-more-sleep-row" lib/widgets/video_player_chrome.dart && echo "sleep timer OK"
 
       - name: Select newest installed Xcode
         run: |
@@ -258,7 +500,9 @@ jobs:
           set -euo pipefail
           flutter analyze --no-pub \
             lib/services/resilient_secure_key_storage.dart \
-            lib/services/native_secure_key_storage.dart
+            lib/services/native_secure_key_storage.dart \
+            lib/pages/player_page.dart \
+            lib/widgets/video_player_chrome.dart
 
       - name: Build Rust core as iOS static library
         run: |
