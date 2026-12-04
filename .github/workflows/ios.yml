@@ -95,10 +95,10 @@ jobs:
            
              /// 在飞的弹幕请求取消柄：切集与销毁时作废（官方 `w()` dispose 的等价）。
              BackendRequest? _danmakuFlight;
-          @@ -844,6 +853,80 @@
+          @@ -843,6 +852,80 @@
+               );
              }
            
-             @override
           +  /// 剩余时间；未开启时为 null。
           +  Duration? get _sleepRemaining {
           +    final at = _sleepAt;
@@ -173,9 +173,9 @@ jobs:
           +    });
           +  }
           +
+             @override
              void dispose() {
                WidgetsBinding.instance.removeObserver(this);
-               _unregisterFairMemoryFlush?.call();
           @@ -851,6 +934,8 @@
                unawaited(NativePlayer.setKeepScreenOn(false).catchError((Object _) {}));
                unawaited(_stopFloating());
